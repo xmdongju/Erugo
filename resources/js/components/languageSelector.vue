@@ -15,6 +15,7 @@ const showLanguageSelector = computed(() => {
 
 // Define available languages as a data structure
 const languages = [
+  { code: 'zh', name: '简体中文', flag: 'cn' },
   { code: 'en', name: 'English', flag: 'gb' },
   { code: 'de', name: 'Deutsch', flag: 'de' },
   { code: 'fr', name: 'Français', flag: 'fr' },

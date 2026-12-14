@@ -956,6 +956,7 @@
       "enabled": "Enabled",
       "general": "General",
       "languages": {
+        "chinese": "Simplified Chinese (简体中文)",
         "dutch": "Dutch",
         "english": "English",
         "french": "French",

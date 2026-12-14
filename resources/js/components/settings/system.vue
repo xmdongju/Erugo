@@ -628,6 +628,8 @@ const handleDeleteAuthProvider = async (id) => {
                 <div class="setting-group-body-item">
                   <label for="default_language">{{ $t('settings.system.default_language') }}</label>
                   <select id="default_language" v-model="settings.default_language">
+                    <!-- Simplified Chinese -->
+                    <option value="zh">{{ t('settings.system.languages.chinese') }}</option>
                     <!-- English-->
                     <option value="en">{{ t('settings.system.languages.english') }}</option>
                     <!-- German-->

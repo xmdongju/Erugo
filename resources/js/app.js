@@ -10,6 +10,7 @@ import 'vue-toastification/dist/index.css'
 import { domData } from './domData'
 
 //import languages
+import zh from './i18n/zh.json'
 import en from './i18n/en.json'
 import de from './i18n/de.json'
 import fr from './i18n/fr.json'
@@ -109,7 +110,7 @@ const observer = new MutationObserver((mutations) => {
 observer.observe(document.body, { childList: true, subtree: true })
 
 const tolgee = Tolgee().use(DevTools()).use(FormatIcu()).init({
-  language: localStorage.getItem('language') || domData().default_language || 'en',
+  language: localStorage.getItem('language') || domData().default_language || 'zh',
 
   // for development
   apiUrl:  import.meta.env.VITE_APP_TOLGEE_API_URL,
@@ -117,6 +118,7 @@ const tolgee = Tolgee().use(DevTools()).use(FormatIcu()).init({
 
   // for production
   staticData: {
+    zh,
     en,
     de,
     fr,
