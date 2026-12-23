@@ -154,7 +154,7 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>原图无损上传（{safe_label}）</title>
-  <link rel="stylesheet" href="/exif-guard/drop.css?v=3" />
+  <link rel="stylesheet" href="/exif-guard/drop.css?v=4" />
 </head>
 <body>
   <div class="wrap">
@@ -197,12 +197,12 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
         </div>
       </div>
 
-      <div class="dropzone" id="dropzone">
+      <label class="dropzone" id="dropzone" for="fileInput">
         <div class="drop-icon">⬆️</div>
         <div class="drop-main">点击选择照片或视频（可一次多选）</div>
         <div class="drop-sub">支持原版 HEIC / JPG / PNG / RAW / MOV / MP4 · 自动检测 EXIF</div>
-      </div>
-      <input type="file" id="fileInput" multiple style="display:none;" />
+      </label>
+      <input type="file" id="fileInput" class="sr-file-input" multiple />
 
       <div class="summary-bar" id="summaryBar"></div>
       <div class="file-list" id="fileList"></div>
@@ -218,11 +218,13 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
           <span id="progressLeft">准备上传…</span>
           <span id="progressRight">0%</span>
         </div>
+        <div class="awake-tip">📱 上传期间请保持亮屏，不要切回微信或锁屏</div>
       </div>
 
+      <div class="ok-box" id="okBox"></div>
       <div class="err-box" id="errBox"></div>
 
-      <button type="button" class="upload-btn" id="uploadBtn" disabled>请先选择照片或视频</button>
+      <button type="button" class="upload-btn empty-btn" id="emptyBtn" disabled>请先点击上方区域选择照片或视频</button>
     </div>
 
     <div class="card done-card" id="doneCard">
@@ -233,12 +235,20 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
     </div>
 
     <div class="footer-note">
-      通道：{safe_label}（/{safe_slug}） · 全程 20 MB 分片原字节传输 · 默认保留 7 天自动清理
+      通道：{safe_label}（/{safe_slug}） · 4 MB 断点续传 · 原字节零压缩 · 默认保留 7 天自动清理
+    </div>
+  </div>
+
+  <div class="sticky-dock" id="stickyDock">
+    <div class="sticky-dock-inner">
+      <div class="dock-status" id="dockStatus"></div>
+      <button type="button" class="upload-btn" id="dockUploadBtn" disabled>请先选择照片或视频</button>
+      <button type="button" class="secondary-btn" id="dockPartialBtn" style="display:none;"></button>
     </div>
   </div>
   <script>window.__DROP_CONFIG__ = {cfg_json};</script>
-  <script src="/exif-guard/exifr.lite.umd.js?v=3" defer></script>
-  <script src="/exif-guard/drop.js?v=3" defer></script>
+  <script src="/exif-guard/exifr.lite.umd.js?v=4" defer></script>
+  <script src="/exif-guard/drop.js?v=4" defer></script>
 </body>
 </html>
 """

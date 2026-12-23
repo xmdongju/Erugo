@@ -31,12 +31,28 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+body.has-dock {
+  padding-bottom: calc(148px + env(safe-area-inset-bottom));
+}
+
 .wrap {
   max-width: 560px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* Visually hidden file input (never display:none so WeChat/HarmonyOS/iOS label triggers work reliably) */
+.sr-file-input {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0.001;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 /* WeChat / QQ top banner (in-flow, never covers anything) */
@@ -199,16 +215,19 @@ body {
   padding: 7px 9px;
 }
 
-/* Dropzone */
+/* Dropzone (native <label for="fileInput">) */
 .dropzone {
+  display: block;
   margin-top: 14px;
   border: 2px dashed #a5b4fc;
   background: #f5f3ff;
   border-radius: 15px;
-  padding: 22px 14px;
+  padding: 20px 14px;
   text-align: center;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease;
+  user-select: none;
+  -webkit-tap-highlight-color: rgba(79, 70, 229, 0.14);
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }
 
 .dropzone.dragover {
@@ -216,10 +235,16 @@ body {
   border-color: var(--brand);
 }
 
+.dropzone.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
 .drop-icon {
-  font-size: 28px;
+  font-size: 26px;
   line-height: 1;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .drop-main {
@@ -250,6 +275,7 @@ body {
 .summary-bar.warn { background: var(--warn-bg); border: 1px solid var(--warn-bd); color: var(--warn-fg); }
 .summary-bar.error { background: var(--err-bg); border: 1px solid var(--err-bd); color: var(--err-fg); }
 .summary-bar.media { background: #eff6ff; border: 1px solid #60a5fa; color: #1e40af; }
+.summary-bar.checking { background: #f1f5f9; border: 1px solid #cbd5e1; color: #334155; }
 
 /* File list */
 .file-list {
@@ -270,6 +296,9 @@ body {
 .file-item.warn { border-left: 4px solid var(--warn-bd); background: #fffdf5; }
 .file-item.error { border-left: 4px solid var(--err-bd); background: #fff9f9; }
 .file-item.media { border-left: 4px solid #3b82f6; }
+.file-item.checking { border-left: 4px solid #94a3b8; background: #f8fafc; }
+.file-item.up-done { background: #f0fdf4; border-color: #bbf7d0; }
+.file-item.up-failed { background: #fef2f2; border-color: #fecaca; }
 
 .file-top {
   display: flex;
@@ -289,8 +318,10 @@ body {
 .file-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .pill {
@@ -305,6 +336,10 @@ body {
 .pill.warn { background: #fef3c7; color: var(--warn-fg); }
 .pill.error { background: #fee2e2; color: var(--err-fg); }
 .pill.media { background: #dbeafe; color: #1e40af; }
+.pill.checking { background: #e2e8f0; color: #475569; }
+.pill.up-done { background: #10b981; color: #fff; }
+.pill.up-uploading { background: #4f46e5; color: #fff; }
+.pill.up-failed { background: #dc2626; color: #fff; }
 
 .rm-btn {
   border: 1px solid #cbd5e1;
@@ -333,7 +368,14 @@ body {
 
 .file-item.error .file-hint { color: #b91c1c; }
 
-/* Note input & submit */
+.file-up-err {
+  margin-top: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+/* Note input & empty submit */
 .field-row {
   margin-top: 14px;
   display: flex;
@@ -363,7 +405,6 @@ body {
 }
 
 .upload-btn {
-  margin-top: 14px;
   width: 100%;
   border: none;
   border-radius: 13px;
@@ -372,19 +413,45 @@ body {
   font-weight: 800;
   color: #fff;
   background: linear-gradient(135deg, var(--brand) 0%, var(--brand-2) 100%);
-  box-shadow: 0 10px 24px rgba(79, 70, 229, 0.28);
+  box-shadow: 0 8px 20px rgba(79, 70, 229, 0.28);
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.upload-btn.empty-btn {
+  margin-top: 14px;
 }
 
 .upload-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.52;
   cursor: not-allowed;
   box-shadow: none;
+}
+
+.secondary-btn {
+  width: 100%;
+  border: 1.5px solid #10b981;
+  border-radius: 12px;
+  padding: 11px 14px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #065f46;
+  background: #ecfdf5;
+  cursor: pointer;
+}
+
+.secondary-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Progress */
 .progress-wrap {
   margin-top: 14px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
   display: none;
 }
 
@@ -405,12 +472,20 @@ body {
 }
 
 .progress-text {
-  margin-top: 6px;
+  margin-top: 7px;
   font-size: 12.5px;
-  color: var(--muted);
+  color: #334155;
+  font-weight: 600;
   display: flex;
   justify-content: space-between;
   gap: 8px;
+}
+
+.awake-tip {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #b45309;
+  font-weight: 600;
 }
 
 /* Status messages */
@@ -427,6 +502,75 @@ body {
 }
 
 .err-box.show { display: block; }
+
+.ok-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-bd);
+  color: var(--ok-fg);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.55;
+  display: none;
+}
+
+.ok-box.show { display: block; }
+
+/* Sticky bottom upload dock (always visible once photos are picked) */
+.sticky-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  background: rgba(255, 255, 255, 0.96);
+  border-top: 1px solid rgba(99, 102, 241, 0.22);
+  box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.12);
+  padding: 10px 14px max(12px, env(safe-area-inset-bottom));
+  display: none;
+}
+
+.sticky-dock.show {
+  display: block;
+}
+
+.sticky-dock-inner {
+  max-width: 560px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dock-status {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #3730a3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dock-status.warn { color: #b45309; }
+.dock-status.err { color: #b91c1c; }
+.dock-status.ok { color: #065f46; }
+
+.dock-badge {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  white-space: nowrap;
+}
+
+.dock-badge.uploading { background: #e0e7ff; color: #3730a3; }
+.dock-badge.err { background: #fee2e2; color: #991b1b; }
+.dock-badge.ok { background: #d1fae5; color: #065f46; }
 
 .done-card {
   display: none;

@@ -2,7 +2,10 @@
   'use strict';
 
   var cfg = window.__DROP_CONFIG__ || { slug: 'drop', label: 'drop', origin: window.location.origin };
-  var CHUNK_SIZE = 20 * 1024 * 1024; // 20 MB chunks (Cloudflare 100MB safe)
+  var CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB resumable chunks for resilient mobile uplinks
+  var MAX_CHUNK_RETRIES = 5;
+  var CHUNK_TIMEOUT_MS = 180000;
+  var SESSION_REUSE_MAX_MS = 90 * 60 * 1000; // Guest token TTL is 2h; reuse within 90m
 
   var IMAGE_EXTS = new Set([
     'jpg', 'jpeg', 'heic', 'heif', 'png', 'webp', 'tif', 'tiff',
@@ -14,9 +17,13 @@
   var ua = navigator.userAgent || '';
   var isInApp = /MicroMessenger|QQ\//i.test(ua);
 
-  var items = []; // { id, file, status, pill, details, hint }
+  // item: { id, file, status, pill, details, hint, uploadState, tusId, uploadedBytes, errorMsg }
+  var items = [];
   var nextId = 1;
   var uploading = false;
+  var sessionState = null; // { accessToken, maxShareSize, defaultExpiryDays, maxExpiryDays, mintedAt }
+  var wakeLockSentinel = null;
+  var guideAutoCollapsed = false;
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -76,8 +83,33 @@
     });
   }
 
-  function readBrowserDimensions(file) {
+  function withTimeout(promise, ms, fallbackVal) {
     return new Promise(function (resolve) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (!settled) {
+          settled = true;
+          resolve(fallbackVal);
+        }
+      }, ms);
+      Promise.resolve(promise).then(function (val) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      }).catch(function () {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallbackVal);
+        }
+      });
+    });
+  }
+
+  function readBrowserDimensions(file) {
+    return withTimeout(new Promise(function (resolve) {
       var ext = extOf(file.name);
       if (!BROWSER_DIM_EXTS.has(ext) && !(file.type && /^image\/(jpeg|png|webp|gif|avif)/i.test(file.type))) {
         resolve(null);
@@ -89,7 +121,7 @@
       img.onload = function () { done({ w: img.naturalWidth || 0, h: img.naturalHeight || 0 }); };
       img.onerror = function () { done(null); };
       img.src = url;
-    });
+    }), 5000, null);
   }
 
   async function inspectFile(file) {
@@ -118,10 +150,10 @@
     var meta = null;
     try {
       if (window.exifr && typeof window.exifr.parse === 'function') {
-        meta = await window.exifr.parse(file, {
+        meta = await withTimeout(window.exifr.parse(file, {
           tiff: true, ifd0: true, exif: true, gps: true,
           xmp: false, iptc: false, icc: false, jfif: false
-        });
+        }), 8000, null);
       }
     } catch (e) {
       meta = null;
@@ -191,53 +223,201 @@
     box.textContent = msg;
   }
 
+  function showOk(msg) {
+    var box = $('okBox');
+    if (!msg) {
+      box.className = 'ok-box';
+      box.textContent = '';
+      return;
+    }
+    box.className = 'ok-box show';
+    box.textContent = msg;
+  }
+
+  async function requestWakeLock() {
+    try {
+      if (navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+      }
+    } catch (e) {
+      wakeLockSentinel = null;
+    }
+  }
+
+  function releaseWakeLock() {
+    if (wakeLockSentinel) {
+      try { wakeLockSentinel.release(); } catch (e) {}
+      wakeLockSentinel = null;
+    }
+  }
+
+  function getStats() {
+    var counts = { ok: 0, warn: 0, error: 0, media: 0, checking: 0 };
+    var up = { pending: 0, uploading: 0, done: 0, failed: 0 };
+    var totalBytes = 0;
+    var doneBytes = 0;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      counts[it.status] = (counts[it.status] || 0) + 1;
+      up[it.uploadState] = (up[it.uploadState] || 0) + 1;
+      totalBytes += it.file.size;
+      if (it.uploadState === 'done') doneBytes += it.file.size;
+    }
+    return { counts: counts, up: up, totalBytes: totalBytes, doneBytes: doneBytes };
+  }
+
+  function renderDock(st) {
+    var dock = $('stickyDock');
+    var dockStatus = $('dockStatus');
+    var dockBtn = $('dockUploadBtn');
+    var partialBtn = $('dockPartialBtn');
+    var emptyBtn = $('emptyBtn');
+
+    if (!items.length) {
+      dock.className = 'sticky-dock';
+      document.body.classList.remove('has-dock');
+      if (emptyBtn) emptyBtn.style.display = '';
+      return;
+    }
+
+    if (emptyBtn) emptyBtn.style.display = 'none';
+    dock.className = 'sticky-dock show';
+    document.body.classList.add('has-dock');
+
+    var remaining = st.up.pending + st.up.failed + st.up.uploading;
+
+    if (uploading) {
+      dockStatus.className = 'dock-status';
+      dockStatus.innerHTML =
+        '<span>正在无损上传（已完成 ' + st.up.done + '/' + items.length + '）</span>' +
+        '<span class="dock-badge uploading">请保持亮屏</span>';
+      dockBtn.disabled = true;
+      dockBtn.textContent = '正在无损上传，请勿切回微信或锁屏…';
+      partialBtn.style.display = 'none';
+      return;
+    }
+
+    if (st.counts.checking > 0) {
+      dockStatus.className = 'dock-status';
+      dockStatus.innerHTML =
+        '<span>正在检测 EXIF（剩余 ' + st.counts.checking + ' 个）…</span>' +
+        '<span class="dock-badge">尚未上传</span>';
+      dockBtn.disabled = true;
+      dockBtn.textContent = '正在检测照片原图信息…';
+      partialBtn.style.display = 'none';
+      return;
+    }
+
+    // All files uploaded to TUS, only finalization failed earlier
+    if (st.up.done === items.length && sessionState) {
+      dockStatus.className = 'dock-status ok';
+      dockStatus.innerHTML =
+        '<span>全部 ' + items.length + ' 个文件已传到服务器，还差最后一步保存</span>' +
+        '<span class="dock-badge ok">待保存送达</span>';
+      dockBtn.disabled = false;
+      dockBtn.textContent = '✅ 立即保存并送达（无需重传）';
+      partialBtn.style.display = 'none';
+      return;
+    }
+
+    // Partial failure / interrupted state
+    if (st.up.done > 0 && remaining > 0) {
+      dockStatus.className = 'dock-status err';
+      dockStatus.innerHTML =
+        '<span>已传完 ' + st.up.done + ' 个，还有 ' + remaining + ' 个未完成</span>' +
+        '<span class="dock-badge err">未送达</span>';
+      dockBtn.disabled = false;
+      dockBtn.textContent = '🔄 继续重传剩余 ' + remaining + ' 个文件';
+      partialBtn.style.display = '';
+      partialBtn.disabled = false;
+      partialBtn.textContent = '✅ 先把已传完的 ' + st.up.done + ' 个文件直接送达';
+      return;
+    }
+
+    if (st.up.failed > 0) {
+      dockStatus.className = 'dock-status err';
+      dockStatus.innerHTML =
+        '<span>上传中断（共 ' + items.length + ' 个 · ' + formatSize(st.totalBytes) + '）</span>' +
+        '<span class="dock-badge err">未送达</span>';
+      dockBtn.disabled = false;
+      dockBtn.textContent = '🔄 重新无损上传（' + items.length + ' 个文件）';
+      partialBtn.style.display = 'none';
+      return;
+    }
+
+    // Ready to upload (freshly picked)
+    dockStatus.className = 'dock-status warn';
+    dockStatus.innerHTML =
+      '<span>已选 ' + items.length + ' 个文件（' + formatSize(st.totalBytes) + '）· 请点下方按钮发送</span>' +
+      '<span class="dock-badge">尚未上传</span>';
+    dockBtn.disabled = false;
+    dockBtn.textContent = '⬆️ 立即无损上传（' + items.length + ' 个文件 · ' + formatSize(st.totalBytes) + '）';
+    partialBtn.style.display = 'none';
+  }
+
   function renderList() {
     var listEl = $('fileList');
     var sumEl = $('summaryBar');
-    var btn = $('uploadBtn');
+    var dz = $('dropzone');
+    var fi = $('fileInput');
+
+    if (dz) dz.classList.toggle('is-disabled', uploading);
+    if (fi) fi.disabled = uploading;
+
+    var st = getStats();
 
     if (!items.length) {
       listEl.innerHTML = '';
       sumEl.className = 'summary-bar';
       sumEl.textContent = '';
-      btn.disabled = true;
-      btn.textContent = '请先选择照片或视频';
+      renderDock(st);
       return;
     }
 
-    var counts = { ok: 0, warn: 0, error: 0, media: 0 };
-    var totalBytes = 0;
-    for (var i = 0; i < items.length; i++) {
-      counts[items[i].status] = (counts[items[i].status] || 0) + 1;
-      totalBytes += items[i].file.size;
-    }
-
-    if (counts.error > 0) {
+    if (st.counts.checking > 0) {
+      sumEl.className = 'summary-bar show checking';
+      sumEl.textContent = '🔍 正在本地检测 EXIF（共 ' + items.length + ' 项，剩余 ' + st.counts.checking + ' 项）…';
+    } else if (st.counts.error > 0) {
       sumEl.className = 'summary-bar show error';
-      sumEl.textContent = '⚠ 检测到 ' + counts.error + ' 张照片缺少 EXIF（共 ' + items.length + ' 项），建议移除后按上方 Safari「选项」步骤重选。';
-    } else if (counts.warn > 0) {
+      sumEl.textContent = '⚠ 检测到 ' + st.counts.error + ' 张照片缺少 EXIF（共 ' + items.length + ' 项），建议移除后按 Safari「选项」重选；确认无误后请点底部按钮上传。';
+    } else if (st.counts.warn > 0) {
       sumEl.className = 'summary-bar show warn';
-      sumEl.textContent = '⚠ ' + counts.warn + ' 张照片缺少 GPS 定位，' + counts.ok + ' 张完整 EXIF（如需定位请点左下角「选项」开启「位置」）。';
-    } else if (counts.ok > 0) {
+      sumEl.textContent = '⚠ ' + st.counts.warn + ' 张缺少 GPS，' + st.counts.ok + ' 张完整 EXIF（尚未上传，请点屏幕底部按钮开始上传）。';
+    } else if (st.counts.ok > 0) {
       sumEl.className = 'summary-bar show ok';
-      sumEl.textContent = '✓ 全部 ' + counts.ok + ' 张照片 EXIF 与 GPS 完整，可直接无损上传！';
+      sumEl.textContent = '✓ 全部 ' + st.counts.ok + ' 张照片 EXIF 检测通过（尚未上传，请点屏幕底部紫色按钮开始上传）';
     } else {
       sumEl.className = 'summary-bar show media';
-      sumEl.textContent = '✓ 已选 ' + items.length + ' 个原文件（原字节分片直传，不压缩）。';
+      sumEl.textContent = '✓ 已选 ' + items.length + ' 个原文件（尚未上传，请点屏幕底部紫色按钮开始上传）。';
     }
 
     listEl.innerHTML = items.map(function (it) {
+      var upClass = '';
+      var upBadge = '';
+      if (it.uploadState === 'done') {
+        upClass = ' up-done';
+        upBadge = '<span class="pill up-done">✓ 已传完</span>';
+      } else if (it.uploadState === 'uploading') {
+        var fpct = it.file.size > 0 ? Math.min(99, Math.round((it.uploadedBytes / it.file.size) * 100)) : 99;
+        upBadge = '<span class="pill up-uploading">上传中 ' + fpct + '%</span>';
+      } else if (it.uploadState === 'failed') {
+        upClass = ' up-failed';
+        upBadge = '<span class="pill up-failed">✕ 中断</span>';
+      }
+
       return (
-        '<div class="file-item ' + it.status + '">' +
+        '<div class="file-item ' + it.status + upClass + '">' +
           '<div class="file-top">' +
             '<span class="file-name" title="' + escapeHtml(it.file.name) + '">' + escapeHtml(it.file.name) + '</span>' +
             '<div class="file-right">' +
+              upBadge +
               '<span class="pill ' + it.status + '">' + escapeHtml(it.pill) + '</span>' +
               (uploading ? '' : '<button type="button" class="rm-btn" data-rm="' + it.id + '">移除</button>') +
             '</div>' +
           '</div>' +
           '<div class="file-meta">' + escapeHtml(it.details.join(' · ')) + '</div>' +
           (it.hint ? '<div class="file-hint">' + escapeHtml(it.hint) + '</div>' : '') +
+          (it.errorMsg ? '<div class="file-up-err">失败原因：' + escapeHtml(it.errorMsg) + '</div>' : '') +
         '</div>'
       );
     }).join('');
@@ -247,33 +427,110 @@
         if (uploading) return;
         var id = Number(rmBtn.getAttribute('data-rm'));
         items = items.filter(function (x) { return x.id !== id; });
+        var hasAnyUploaded = items.some(function (x) { return x.uploadState === 'done' || x.tusId; });
+        if (!hasAnyUploaded) sessionState = null;
         renderList();
       });
     });
 
-    btn.disabled = uploading;
-    btn.textContent = uploading
-      ? '正在无损上传中，请勿关闭页面…'
-      : '开始无损上传（' + items.length + ' 个文件 · ' + formatSize(totalBytes) + '）';
+    renderDock(st);
   }
 
-  async function addFiles(fileList) {
+  function addFiles(fileList) {
     if (!fileList || !fileList.length || uploading) return;
     showError('');
+    showOk('');
+
+    // Auto-collapse guide once files are chosen so the list and button stay prominent on phones
+    if (!guideAutoCollapsed) {
+      var gb = $('guideBox');
+      var gt = $('guideToggle');
+      if (gb && !gb.classList.contains('collapsed')) {
+        gb.classList.add('collapsed');
+        if (gt) gt.textContent = '展开步骤';
+      }
+      guideAutoCollapsed = true;
+    }
+
     var arr = Array.prototype.slice.call(fileList);
+    var added = [];
     for (var i = 0; i < arr.length; i++) {
       var f = arr[i];
-      var info = await inspectFile(f);
-      items.push({
+      var item = {
         id: nextId++,
         file: f,
-        status: info.status,
-        pill: info.pill,
-        details: info.details,
-        hint: info.hint
-      });
+        status: 'checking',
+        pill: '检测中…',
+        details: [formatSize(f.size), '正在读取 EXIF…'],
+        hint: '',
+        uploadState: 'pending',
+        tusId: null,
+        uploadedBytes: 0,
+        errorMsg: ''
+      };
+      items.push(item);
+      added.push(item);
     }
     renderList();
+
+    // Inspect added files sequentially in background without blocking initial UI render
+    (async function () {
+      for (var j = 0; j < added.length; j++) {
+        var cur = added[j];
+        var info = await inspectFile(cur.file);
+        cur.status = info.status;
+        cur.pill = info.pill;
+        cur.details = info.details;
+        cur.hint = info.hint;
+        renderList();
+      }
+    })();
+  }
+
+  function isFatalUploadError(err) {
+    var code = err && err.httpStatus ? err.httpStatus : 0;
+    return code === 401 || code === 403 || code === 413;
+  }
+
+  async function ensureSession() {
+    var now = Date.now();
+    if (sessionState && sessionState.accessToken && (now - sessionState.mintedAt) < SESSION_REUSE_MAX_MS) {
+      return sessionState;
+    }
+
+    // If old session expired, clear stale tusIds so files restart cleanly under the new guest token
+    if (sessionState) {
+      sessionState = null;
+      for (var i = 0; i < items.length; i++) {
+        items[i].tusId = null;
+        items[i].uploadedBytes = 0;
+        items[i].uploadState = 'pending';
+        items[i].errorMsg = '';
+      }
+    }
+
+    var sessResp = await fetch('/exif-guard-api/session/' + encodeURIComponent(cfg.slug), {
+      method: 'POST',
+      headers: {
+        'Accept': 'application/json',
+        'X-Requested-With': 'ErugoDrop'
+      }
+    });
+    var sessData = await sessResp.json().catch(function () { return {}; });
+    if (!sessResp.ok || !sessData.access_token) {
+      var e = new Error(sessData.message || '无法建立上传会话，请刷新重试');
+      e.httpStatus = sessResp.status;
+      throw e;
+    }
+
+    sessionState = {
+      accessToken: sessData.access_token,
+      maxShareSize: Number(sessData.max_share_size || 0),
+      defaultExpiryDays: Number(sessData.default_expiry_days || 7),
+      maxExpiryDays: Number(sessData.max_expiry_days || 10),
+      mintedAt: Date.now()
+    };
+    return sessionState;
   }
 
   function tusCreate(file, accessToken) {
@@ -289,12 +546,36 @@
     }).then(async function (resp) {
       if (!resp.ok) {
         var txt = await resp.text().catch(function () { return ''; });
-        throw new Error('创建上传失败（HTTP ' + resp.status + '）：' + (txt || resp.statusText));
+        var err = new Error('创建上传失败（HTTP ' + resp.status + '）：' + (txt || resp.statusText));
+        err.httpStatus = resp.status;
+        throw err;
       }
       var loc = resp.headers.get('Location') || '';
       var uploadId = loc.replace(/\/+$/, '').split('/').pop();
       if (!uploadId) throw new Error('服务器未返回上传 ID');
       return uploadId;
+    });
+  }
+
+  function tusHeadOffset(uploadId, accessToken) {
+    return fetch('/files/' + encodeURIComponent(uploadId), {
+      method: 'HEAD',
+      cache: 'no-store',
+      headers: {
+        'Tus-Resumable': '1.0.0',
+        'Authorization': 'Bearer ' + accessToken
+      }
+    }).then(function (resp) {
+      if (resp.status === 404 || resp.status === 410) {
+        return { gone: true, offset: 0 };
+      }
+      if (!resp.ok) {
+        return { gone: false, offset: null, status: resp.status };
+      }
+      var off = parseInt(resp.headers.get('Upload-Offset') || '', 10);
+      return { gone: false, offset: Number.isFinite(off) ? off : null };
+    }).catch(function () {
+      return { gone: false, offset: null };
     });
   }
 
@@ -316,50 +597,206 @@
           var nextOff = parseInt(xhr.getResponseHeader('Upload-Offset') || String(offset + chunkBlob.size), 10);
           resolve(nextOff);
         } else {
-          reject(new Error('分片上传失败（HTTP ' + xhr.status + '）'));
+          var err = new Error('分片上传失败（HTTP ' + xhr.status + '）');
+          err.httpStatus = xhr.status;
+          reject(err);
         }
       };
-      xhr.onerror = function () { reject(new Error('网络中断，请检查连接后重试')); };
-      xhr.ontimeout = function () { reject(new Error('上传超时，请重试')); };
-      xhr.timeout = 600000;
+      xhr.onerror = function () { reject(new Error('网络连接中断（请检查信号或避免锁屏）')); };
+      xhr.ontimeout = function () { reject(new Error('单分片上传超时，请重试')); };
+      xhr.timeout = CHUNK_TIMEOUT_MS;
       xhr.send(chunkBlob);
     });
   }
 
-  async function uploadSingleFileWithTus(file, accessToken, onFileBytes) {
-    var uploadId = await tusCreate(file, accessToken);
-    if (file.size === 0) {
-      onFileBytes(0);
-      return uploadId;
-    }
+  async function uploadItemWithTus(item, accessToken, onItemBytes) {
+    var file = item.file;
     var offset = 0;
+
+    // Resume existing tusId via HEAD if present
+    if (item.tusId) {
+      var probe = await tusHeadOffset(item.tusId, accessToken);
+      if (probe.gone) {
+        item.tusId = null;
+        item.uploadedBytes = 0;
+      } else if (probe.offset !== null) {
+        offset = probe.offset;
+        item.uploadedBytes = offset;
+        onItemBytes(offset);
+        if (offset >= file.size) {
+          return item.tusId;
+        }
+      }
+    }
+
+    if (!item.tusId) {
+      item.tusId = await tusCreate(file, accessToken);
+      offset = 0;
+    }
+
+    if (file.size === 0) {
+      item.uploadedBytes = 0;
+      onItemBytes(0);
+      return item.tusId;
+    }
+
+    var recreateCount = 0;
     while (offset < file.size) {
       var end = Math.min(offset + CHUNK_SIZE, file.size);
       var slice = file.slice(offset, end);
       var lastErr = null;
-      for (var attempt = 0; attempt < 3; attempt++) {
+      var chunkDone = false;
+
+      for (var attempt = 0; attempt < MAX_CHUNK_RETRIES; attempt++) {
         try {
-          offset = await tusPatchChunk(uploadId, slice, offset, accessToken, function (loaded) {
-            onFileBytes(offset + loaded);
+          var baseOff = offset;
+          offset = await tusPatchChunk(item.tusId, slice, baseOff, accessToken, function (loaded) {
+            var curBytes = Math.min(file.size, baseOff + loaded);
+            item.uploadedBytes = curBytes;
+            onItemBytes(curBytes);
           });
+          item.uploadedBytes = offset;
+          onItemBytes(offset);
           lastErr = null;
+          chunkDone = true;
           break;
         } catch (err) {
           lastErr = err;
+          if (isFatalUploadError(err)) throw err;
+
+          // Wait with progressive backoff, then query server's real Upload-Offset before retrying
           await new Promise(function (r) { setTimeout(r, 1200 * (attempt + 1)); });
+          var check = await tusHeadOffset(item.tusId, accessToken);
+          if (check.gone) {
+            if (recreateCount >= 2) throw err;
+            recreateCount += 1;
+            // Upload disappeared on server; recreate and restart from 0
+            item.tusId = await tusCreate(file, accessToken);
+            offset = 0;
+            item.uploadedBytes = 0;
+            onItemBytes(0);
+            chunkDone = true; // break inner retry loop so outer while slices from new offset 0
+            break;
+          }
+          if (check.offset !== null && check.offset > offset) {
+            offset = check.offset;
+            item.uploadedBytes = offset;
+            onItemBytes(offset);
+            chunkDone = true; // chunk (or partial chunk) already landed on server!
+            break;
+          }
         }
       }
-      if (lastErr) throw lastErr;
-      onFileBytes(offset);
+
+      if (!chunkDone && lastErr) throw lastErr;
     }
-    return uploadId;
+
+    return item.tusId;
+  }
+
+  async function finalizeItems(targetItems, sess) {
+    var uploadIds = [];
+    var filePaths = {};
+    var usedNames = {};
+    var totalBytes = 0;
+
+    for (var i = 0; i < targetItems.length; i++) {
+      var it = targetItems[i];
+      var f = it.file;
+      totalBytes += f.size;
+      uploadIds.push(it.tusId);
+
+      var cleanName = f.name || ('photo_' + (i + 1));
+      if (usedNames[cleanName]) {
+        usedNames[cleanName] += 1;
+        var dot = cleanName.lastIndexOf('.');
+        cleanName = dot > 0
+          ? cleanName.slice(0, dot) + '_' + usedNames[cleanName] + cleanName.slice(dot)
+          : cleanName + '_' + usedNames[cleanName];
+      } else {
+        usedNames[cleanName] = 1;
+      }
+      filePaths[it.tusId] = cleanName;
+    }
+
+    var days = Math.max(1, Math.min(sess.defaultExpiryDays || 7, sess.maxExpiryDays || 10));
+    var expDate = new Date(Date.now() + days * 86400 * 1000).toISOString().slice(0, 10);
+    var noteVal = ($('noteInput').value || '').trim();
+    var stamp = formatDate(new Date());
+    var shareName = noteVal || ((cfg.label || cfg.slug) + ' 原图 ' + stamp);
+
+    var finalOk = false;
+    var lastMsg = '';
+    for (var attempt = 0; attempt < 6; attempt++) {
+      var finResp = await fetch('/api/uploads/create-share-from-uploads', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'Authorization': 'Bearer ' + sess.accessToken
+        },
+        body: JSON.stringify({
+          upload_id: makeUuid(),
+          name: shareName.slice(0, 255),
+          description: '通过永久原图通道 /' + cfg.slug + ' 免密上传（共 ' + targetItems.length + ' 个文件，' + formatSize(totalBytes) + '）',
+          recipients: [],
+          uploadIds: uploadIds,
+          filePaths: filePaths,
+          expiry_date: expDate,
+          password: '',
+          password_confirm: ''
+        })
+      });
+      var finData = await finResp.json().catch(function () { return {}; });
+      if (finResp.ok) {
+        finalOk = true;
+        break;
+      }
+      lastMsg = finData.message || ('HTTP ' + finResp.status);
+      if (lastMsg.indexOf('not found or not completed') !== -1 && attempt < 5) {
+        await new Promise(function (r) { setTimeout(r, 600 * Math.pow(2, attempt)); });
+        continue;
+      }
+      break;
+    }
+
+    if (!finalOk) {
+      throw new Error('收尾保存失败：' + (lastMsg || '请点底部按钮重试保存'));
+    }
+
+    return { count: targetItems.length, totalBytes: totalBytes };
+  }
+
+  function updateGlobalProgress(labelText) {
+    var progWrap = $('progressWrap');
+    var progFill = $('progressFill');
+    var progLeft = $('progressLeft');
+    var progRight = $('progressRight');
+
+    var totalBytes = 0;
+    var loadedBytes = 0;
+    for (var i = 0; i < items.length; i++) {
+      totalBytes += items[i].file.size;
+      loadedBytes += (items[i].uploadState === 'done') ? items[i].file.size : Math.min(items[i].file.size, items[i].uploadedBytes || 0);
+    }
+
+    var pct = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 99;
+    progWrap.className = 'progress-wrap show';
+    progFill.style.width = Math.max(2, pct) + '%';
+    if (labelText) progLeft.textContent = labelText;
+    progRight.textContent = pct + '% (' + formatSize(loadedBytes) + ' / ' + formatSize(totalBytes) + ')';
   }
 
   async function startUpload() {
     if (!items.length || uploading) return;
+    var st0 = getStats();
+    if (st0.counts.checking > 0) return;
+
     uploading = true;
     showError('');
+    showOk('');
     renderList();
+    requestWakeLock();
 
     var progWrap = $('progressWrap');
     var progFill = $('progressFill');
@@ -369,122 +806,125 @@
     progFill.style.width = '2%';
     progLeft.textContent = '正在建立免密上传通道…';
     progRight.textContent = '0%';
+    try { progWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
 
     try {
-      // 1. Mint guest session server-side (1 request, zero login UI)
-      var sessResp = await fetch('/exif-guard-api/session/' + encodeURIComponent(cfg.slug), {
-        method: 'POST',
-        headers: {
-          'Accept': 'application/json',
-          'X-Requested-With': 'ErugoDrop'
-        }
-      });
-      var sessData = await sessResp.json().catch(function () { return {}; });
-      if (!sessResp.ok || !sessData.access_token) {
-        throw new Error(sessData.message || '无法建立上传会话，请刷新重试');
-      }
-
-      var accessToken = sessData.access_token;
+      var sess = await ensureSession();
       var totalBytes = items.reduce(function (s, it) { return s + it.file.size; }, 0);
-      if (sessData.max_share_size && totalBytes > sessData.max_share_size) {
-        throw new Error('所选文件总大小超出单次限制（' + formatSize(sessData.max_share_size) + '），请分批上传。');
+      if (sess.maxShareSize && totalBytes > sess.maxShareSize) {
+        throw new Error('所选文件总大小超出单次限制（' + formatSize(sess.maxShareSize) + '），请分批上传。');
       }
 
-      // 2. Upload each file raw via TUS 1.0.0
-      var completedBytes = 0;
-      var uploadIds = [];
-      var filePaths = {};
-      var usedNames = {};
-
+      // Upload only items that aren't already 'done'
+      var lastRenderTs = 0;
       for (var i = 0; i < items.length; i++) {
-        var f = items[i].file;
-        progLeft.textContent = '正在上传 (' + (i + 1) + '/' + items.length + ')：' + f.name;
+        var it = items[i];
+        if (it.uploadState === 'done' && it.tusId) continue;
 
-        var tusId = await uploadSingleFileWithTus(f, accessToken, function (fileLoaded) {
-          var overall = completedBytes + fileLoaded;
-          var pct = totalBytes > 0 ? Math.min(99, Math.round((overall / totalBytes) * 100)) : 99;
-          progFill.style.width = pct + '%';
-          progRight.textContent = pct + '% (' + formatSize(overall) + ' / ' + formatSize(totalBytes) + ')';
-        });
+        it.uploadState = 'uploading';
+        it.errorMsg = '';
+        renderList();
+        updateGlobalProgress('正在上传 (' + (i + 1) + '/' + items.length + ')：' + it.file.name);
 
-        completedBytes += f.size;
-        uploadIds.push(tusId);
+        try {
+          await uploadItemWithTus(it, sess.accessToken, function () {
+            updateGlobalProgress('正在上传 (' + (i + 1) + '/' + items.length + ')：' + it.file.name);
+            var now = Date.now();
+            if (now - lastRenderTs > 450) {
+              lastRenderTs = now;
+              renderList();
+            }
+          });
+          it.uploadState = 'done';
+          it.uploadedBytes = it.file.size;
+          it.errorMsg = '';
+          renderList();
+        } catch (fileErr) {
+          it.uploadState = 'failed';
+          it.errorMsg = (fileErr && fileErr.message) ? fileErr.message : '网络中断';
+          renderList();
 
-        // Deduplicate identical filenames within one batch
-        var cleanName = f.name || ('photo_' + (i + 1));
-        if (usedNames[cleanName]) {
-          usedNames[cleanName] += 1;
-          var dot = cleanName.lastIndexOf('.');
-          cleanName = dot > 0
-            ? cleanName.slice(0, dot) + '_' + usedNames[cleanName] + cleanName.slice(dot)
-            : cleanName + '_' + usedNames[cleanName];
-        } else {
-          usedNames[cleanName] = 1;
+          var doneNow = items.filter(function (x) { return x.uploadState === 'done'; }).length;
+          if (doneNow > 0) {
+            throw new Error(
+              '第 ' + (i + 1) + ' 个文件（' + it.file.name + '）上传中断：' + it.errorMsg +
+              '。前面已传完的 ' + doneNow + ' 个文件不会丢失，你可以点下方「继续重传剩余文件」，或直接「先把已传完的送达」。'
+            );
+          }
+          throw new Error('上传中断（' + it.file.name + '）：' + it.errorMsg);
         }
-        filePaths[tusId] = cleanName;
       }
 
-      // 3. Finalize into Erugo Share (delivered straight to Admin's My Shares)
+      // All files are done -> finalize into Erugo Share
       progLeft.textContent = '正在封装原图批次并送达收件箱…';
       progFill.style.width = '99%';
 
-      var days = Math.max(1, Math.min(Number(sessData.default_expiry_days || 7), Number(sessData.max_expiry_days || 10)));
-      var expDate = new Date(Date.now() + days * 86400 * 1000).toISOString().slice(0, 10);
-      var noteVal = ($('noteInput').value || '').trim();
-      var stamp = formatDate(new Date());
-      var shareName = noteVal || ((cfg.label || cfg.slug) + ' 原图 ' + stamp);
-
-      var finalOk = false;
-      var lastMsg = '';
-      for (var attempt = 0; attempt < 6; attempt++) {
-        var finResp = await fetch('/api/uploads/create-share-from-uploads', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'Authorization': 'Bearer ' + accessToken
-          },
-          body: JSON.stringify({
-            upload_id: makeUuid(),
-            name: shareName.slice(0, 255),
-            description: '通过永久原图通道 /' + cfg.slug + ' 免密上传（共 ' + items.length + ' 个文件，' + formatSize(totalBytes) + '）',
-            recipients: [],
-            uploadIds: uploadIds,
-            filePaths: filePaths,
-            expiry_date: expDate,
-            password: '',
-            password_confirm: ''
-          })
-        });
-        var finData = await finResp.json().catch(function () { return {}; });
-        if (finResp.ok) {
-          finalOk = true;
-          break;
-        }
-        lastMsg = finData.message || ('HTTP ' + finResp.status);
-        if (lastMsg.indexOf('not found or not completed') !== -1 && attempt < 5) {
-          await new Promise(function (r) { setTimeout(r, 600 * Math.pow(2, attempt)); });
-          continue;
-        }
-        break;
-      }
-
-      if (!finalOk) {
-        throw new Error('收尾保存失败：' + (lastMsg || '请重试'));
-      }
+      var res = await finalizeItems(items, sess);
 
       progFill.style.width = '100%';
       progRight.textContent = '100%';
 
-      var okCount = items.length;
       $('mainCard').style.display = 'none';
-      $('doneDesc').textContent = '已将 ' + okCount + ' 个原文件（' + formatSize(totalBytes) + '）按原始字节无损送达，EXIF 与拍摄信息全程未改动。你可以直接通知对方查收！';
+      $('doneDesc').textContent = '已将 ' + res.count + ' 个原文件（' + formatSize(res.totalBytes) + '）按原始字节无损送达，EXIF 与拍摄信息全程未改动。你可以直接通知对方查收！';
       $('doneCard').className = 'card done-card show';
       items = [];
+      sessionState = null;
       $('fileInput').value = '';
       $('noteInput').value = '';
     } catch (err) {
       showError(err && err.message ? err.message : '上传失败，请稍后重试');
+    } finally {
+      uploading = false;
+      releaseWakeLock();
+      renderList();
+    }
+  }
+
+  async function deliverCompletedOnly() {
+    if (uploading || !sessionState) return;
+    var doneItems = items.filter(function (x) { return x.uploadState === 'done' && x.tusId; });
+    if (!doneItems.length) return;
+
+    uploading = true;
+    showError('');
+    showOk('');
+    renderList();
+
+    var progWrap = $('progressWrap');
+    var progFill = $('progressFill');
+    var progLeft = $('progressLeft');
+    var progRight = $('progressRight');
+    progWrap.className = 'progress-wrap show';
+    progFill.style.width = '95%';
+    progLeft.textContent = '正在把已传完的 ' + doneItems.length + ' 个原文件送达收件箱…';
+    progRight.textContent = '95%';
+
+    try {
+      var res = await finalizeItems(doneItems, sessionState);
+      var deliveredIds = new Set(doneItems.map(function (x) { return x.id; }));
+
+      // Keep only undelivered items and reset their TUS state because old guest session is now completed
+      items = items.filter(function (x) { return !deliveredIds.has(x.id); });
+      sessionState = null;
+      for (var i = 0; i < items.length; i++) {
+        items[i].tusId = null;
+        items[i].uploadedBytes = 0;
+        items[i].uploadState = 'pending';
+        items[i].errorMsg = '';
+      }
+
+      progWrap.className = 'progress-wrap';
+      if (!items.length) {
+        $('mainCard').style.display = 'none';
+        $('doneDesc').textContent = '已将 ' + res.count + ' 个原文件（' + formatSize(res.totalBytes) + '）无损送达！';
+        $('doneCard').className = 'card done-card show';
+        $('fileInput').value = '';
+        $('noteInput').value = '';
+      } else {
+        showOk('✅ 已成功送达 ' + res.count + ' 个原文件（' + formatSize(res.totalBytes) + '）！下方还剩 ' + items.length + ' 个未传完的文件，网络稳定后点底部按钮继续传即可。');
+      }
+    } catch (err) {
+      showError(err && err.message ? err.message : '保存已传文件失败，请稍后重试');
     } finally {
       uploading = false;
       renderList();
@@ -492,6 +932,13 @@
   }
 
   function init() {
+    window.addEventListener('beforeunload', function (e) {
+      if (uploading) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
     // WeChat / QQ banner
     if (isInApp) {
       $('inappBanner').style.display = 'block';
@@ -522,10 +969,9 @@
       guideToggle.textContent = col ? '展开步骤' : '收起';
     });
 
-    // Dropzone & file input
+    // Dropzone (<label for="fileInput">) & file input
     var dz = $('dropzone');
     var fi = $('fileInput');
-    dz.addEventListener('click', function () { if (!uploading) fi.click(); });
     fi.addEventListener('change', function () {
       if (fi.files && fi.files.length) {
         addFiles(fi.files);
@@ -533,20 +979,22 @@
       }
     });
 
-    dz.addEventListener('dragover', function (e) { e.preventDefault(); dz.classList.add('dragover'); });
+    dz.addEventListener('dragover', function (e) { e.preventDefault(); if (!uploading) dz.classList.add('dragover'); });
     dz.addEventListener('dragleave', function () { dz.classList.remove('dragover'); });
     dz.addEventListener('drop', function (e) {
       e.preventDefault();
       dz.classList.remove('dragover');
-      if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
+      if (!uploading && e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
     });
 
-    $('uploadBtn').addEventListener('click', startUpload);
+    $('dockUploadBtn').addEventListener('click', startUpload);
+    $('dockPartialBtn').addEventListener('click', deliverCompletedOnly);
     $('againBtn').addEventListener('click', function () {
       $('doneCard').className = 'card done-card';
       $('mainCard').style.display = 'block';
       $('progressWrap').className = 'progress-wrap';
       showError('');
+      showOk('');
       renderList();
     });
 
