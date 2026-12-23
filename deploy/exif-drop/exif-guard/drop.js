@@ -24,6 +24,8 @@
   var sessionState = null; // { accessToken, maxShareSize, defaultExpiryDays, maxExpiryDays, mintedAt }
   var wakeLockSentinel = null;
   var guideAutoCollapsed = false;
+  var speedSamples = [];
+  var lastProgressLabel = '';
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -55,6 +57,41 @@
     var p = function (n) { return n < 10 ? '0' + n : String(n); };
     return dt.getFullYear() + '-' + p(dt.getMonth() + 1) + '-' + p(dt.getDate()) +
       ' ' + p(dt.getHours()) + ':' + p(dt.getMinutes());
+  }
+
+  function formatSpeed(bps) {
+    if (!Number.isFinite(bps) || bps <= 0) return '';
+    if (bps < 1024) return Math.round(bps) + ' B/s';
+    if (bps < 1024 * 1024) return (bps / 1024).toFixed(1) + ' KB/s';
+    return (bps / (1024 * 1024)).toFixed(2) + ' MB/s';
+  }
+
+  function formatEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return '';
+    var s = Math.ceil(seconds);
+    if (s < 60) return '剩余约 ' + s + ' 秒';
+    var m = Math.floor(s / 60);
+    var rem = s % 60;
+    if (m < 60) return '剩余约 ' + m + ' 分' + (rem > 0 ? ' ' + rem + ' 秒' : '');
+    var h = Math.floor(m / 60);
+    return '剩余约 ' + h + ' 小时 ' + (m % 60) + ' 分';
+  }
+
+  function computeSpeedAndEta(loadedBytes, totalBytes) {
+    var now = Date.now();
+    speedSamples.push({ t: now, b: loadedBytes });
+    while (speedSamples.length > 2 && (now - speedSamples[0].t) > 3500) {
+      speedSamples.shift();
+    }
+    if (speedSamples.length < 2) return { speedText: '', etaText: '' };
+    var first = speedSamples[0];
+    var dt = (now - first.t) / 1000;
+    var db = loadedBytes - first.b;
+    if (dt < 0.35 || db <= 0) return { speedText: '', etaText: '' };
+    var bps = db / dt;
+    var speedText = formatSpeed(bps);
+    var etaText = (dt >= 0.7 && totalBytes > loadedBytes) ? formatEta((totalBytes - loadedBytes) / bps) : '';
+    return { speedText: speedText, etaText: etaText };
   }
 
   function cleanCamera(make, model) {
@@ -272,9 +309,11 @@
     var dockBtn = $('dockUploadBtn');
     var partialBtn = $('dockPartialBtn');
     var emptyBtn = $('emptyBtn');
+    var dockProg = $('dockProg');
 
     if (!items.length) {
       dock.className = 'sticky-dock';
+      if (dockProg) dockProg.className = 'dock-prog';
       document.body.classList.remove('has-dock');
       if (emptyBtn) emptyBtn.style.display = '';
       return;
@@ -289,12 +328,23 @@
     if (uploading) {
       dockStatus.className = 'dock-status';
       dockStatus.innerHTML =
-        '<span>正在无损上传（已完成 ' + st.up.done + '/' + items.length + '）</span>' +
+        '<span>正在无损传输（已完成 ' + st.up.done + '/' + items.length + '）</span>' +
         '<span class="dock-badge uploading">请保持亮屏</span>';
+      if (dockProg) dockProg.className = 'dock-prog show';
       dockBtn.disabled = true;
-      dockBtn.textContent = '正在无损上传，请勿切回微信或锁屏…';
+      dockBtn.textContent = '正在无损传输，请勿切回微信或锁屏…';
       partialBtn.style.display = 'none';
       return;
+    }
+
+    if (dockProg) {
+      if (st.up.done > 0 || st.up.failed > 0) {
+        dockProg.className = 'dock-prog show';
+      } else {
+        dockProg.className = 'dock-prog';
+      }
+      var dFill = $('dockProgFill');
+      if (dFill) dFill.classList.remove('active');
     }
 
     if (st.counts.checking > 0) {
@@ -394,19 +444,39 @@
     listEl.innerHTML = items.map(function (it) {
       var upClass = '';
       var upBadge = '';
+      var showItemBar = false;
+      var fpct = 0;
+      var fbytes = Math.min(it.file.size, it.uploadedBytes || 0);
+      var fStateText = '';
+
       if (it.uploadState === 'done') {
         upClass = ' up-done';
         upBadge = '<span class="pill up-done">✓ 已传完</span>';
+        showItemBar = true;
+        fpct = 100;
+        fbytes = it.file.size;
+        fStateText = '100% · 已完整接收';
       } else if (it.uploadState === 'uploading') {
-        var fpct = it.file.size > 0 ? Math.min(99, Math.round((it.uploadedBytes / it.file.size) * 100)) : 99;
-        upBadge = '<span class="pill up-uploading">上传中 ' + fpct + '%</span>';
+        fpct = it.file.size > 0 ? Math.min(99, Math.round((fbytes / it.file.size) * 100)) : 99;
+        upBadge = '<span class="pill up-uploading" data-fpill="' + it.id + '">传输中 ' + fpct + '%</span>';
+        showItemBar = true;
+        fStateText = (fbytes >= it.file.size && it.file.size > 0)
+          ? '99% · 等待服务器确认…'
+          : (fpct + '% · ' + formatSize(fbytes) + ' / ' + formatSize(it.file.size));
       } else if (it.uploadState === 'failed') {
         upClass = ' up-failed';
+        fpct = it.file.size > 0 ? Math.min(99, Math.round((fbytes / it.file.size) * 100)) : 0;
         upBadge = '<span class="pill up-failed">✕ 中断</span>';
+        showItemBar = true;
+        fStateText = '已传 ' + fpct + '%（' + formatSize(fbytes) + ' / ' + formatSize(it.file.size) + '）';
+      } else if (uploading) {
+        showItemBar = true;
+        fpct = 0;
+        fStateText = '排队等待传输…';
       }
 
       return (
-        '<div class="file-item ' + it.status + upClass + '">' +
+        '<div class="file-item ' + it.status + upClass + '" data-item-id="' + it.id + '">' +
           '<div class="file-top">' +
             '<span class="file-name" title="' + escapeHtml(it.file.name) + '">' + escapeHtml(it.file.name) + '</span>' +
             '<div class="file-right">' +
@@ -416,6 +486,10 @@
             '</div>' +
           '</div>' +
           '<div class="file-meta">' + escapeHtml(it.details.join(' · ')) + '</div>' +
+          '<div class="file-prog' + (showItemBar ? ' show' : '') + '">' +
+            '<div class="file-prog-track"><div class="file-prog-fill" data-ffill="' + it.id + '" style="width:' + fpct + '%"></div></div>' +
+            '<div class="file-prog-meta"><span data-ftext="' + it.id + '">' + escapeHtml(fStateText) + '</span><span>' + formatSize(it.file.size) + '</span></div>' +
+          '</div>' +
           (it.hint ? '<div class="file-hint">' + escapeHtml(it.hint) + '</div>' : '') +
           (it.errorMsg ? '<div class="file-up-err">失败原因：' + escapeHtml(it.errorMsg) + '</div>' : '') +
         '</div>'
@@ -767,12 +841,60 @@
     return { count: targetItems.length, totalBytes: totalBytes };
   }
 
-  function updateGlobalProgress(labelText) {
+  function updateItemProgressDom(it) {
+    var fbytes = Math.min(it.file.size, it.uploadedBytes || 0);
+    var fpct = it.file.size > 0 ? Math.min(99, Math.round((fbytes / it.file.size) * 100)) : 99;
+    var fill = document.querySelector('[data-ffill="' + it.id + '"]');
+    if (fill) fill.style.width = fpct + '%';
+    var pill = document.querySelector('[data-fpill="' + it.id + '"]');
+    if (pill) pill.textContent = '传输中 ' + fpct + '%';
+    var txt = document.querySelector('[data-ftext="' + it.id + '"]');
+    if (txt) {
+      txt.textContent = (fbytes >= it.file.size && it.file.size > 0)
+        ? '99% · 等待服务器确认…'
+        : (fpct + '% · ' + formatSize(fbytes) + ' / ' + formatSize(it.file.size));
+    }
+  }
+
+  function setProgressBars(pct, leftText, rightText, subLeft, subRight, activeAnim) {
     var progWrap = $('progressWrap');
     var progFill = $('progressFill');
     var progLeft = $('progressLeft');
     var progRight = $('progressRight');
+    var progSubLeft = $('progressSubLeft');
+    var progSubRight = $('progressSubRight');
 
+    var dockProg = $('dockProg');
+    var dockFill = $('dockProgFill');
+    var dockLeft = $('dockProgLeft');
+    var dockRight = $('dockProgRight');
+
+    var widthStr = Math.max(0, Math.min(100, pct)) + '%';
+
+    if (progWrap) progWrap.className = 'progress-wrap show';
+    if (progFill) {
+      progFill.style.width = widthStr;
+      progFill.classList.toggle('active', !!activeAnim);
+    }
+    if (progLeft && leftText !== null) progLeft.textContent = leftText;
+    if (progRight && rightText !== null) progRight.textContent = rightText;
+    if (progSubLeft && subLeft !== null) progSubLeft.textContent = subLeft;
+    if (progSubRight && subRight !== null) progSubRight.textContent = subRight;
+
+    if (dockProg) dockProg.className = 'dock-prog show';
+    if (dockFill) {
+      dockFill.style.width = widthStr;
+      dockFill.classList.toggle('active', !!activeAnim);
+    }
+    if (dockLeft) {
+      dockLeft.textContent = subLeft || leftText || '';
+    }
+    if (dockRight && rightText !== null) {
+      dockRight.textContent = subRight ? (rightText + ' · ' + subRight) : rightText;
+    }
+  }
+
+  function updateGlobalProgress(labelText, activeItem) {
     var totalBytes = 0;
     var loadedBytes = 0;
     for (var i = 0; i < items.length; i++) {
@@ -780,11 +902,17 @@
       loadedBytes += (items[i].uploadState === 'done') ? items[i].file.size : Math.min(items[i].file.size, items[i].uploadedBytes || 0);
     }
 
+    if (labelText) lastProgressLabel = labelText;
+    if (activeItem) updateItemProgressDom(activeItem);
+
     var pct = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 99;
-    progWrap.className = 'progress-wrap show';
-    progFill.style.width = Math.max(2, pct) + '%';
-    if (labelText) progLeft.textContent = labelText;
-    progRight.textContent = pct + '% (' + formatSize(loadedBytes) + ' / ' + formatSize(totalBytes) + ')';
+    var se = computeSpeedAndEta(loadedBytes, totalBytes);
+    var bytesText = formatSize(loadedBytes) + ' / ' + formatSize(totalBytes);
+    var rightText = pct + '%';
+    var subLeft = bytesText + (se.speedText ? (' · ' + se.speedText) : '');
+    var subRight = se.etaText || (loadedBytes >= totalBytes && totalBytes > 0 ? '等待服务器确认…' : '');
+
+    setProgressBars(Math.max(2, pct), lastProgressLabel || '正在无损传输…', rightText, subLeft, subRight, true);
   }
 
   async function startUpload() {
@@ -793,19 +921,15 @@
     if (st0.counts.checking > 0) return;
 
     uploading = true;
+    speedSamples = [];
+    lastProgressLabel = '正在建立免密上传通道…';
     showError('');
     showOk('');
     renderList();
     requestWakeLock();
 
+    setProgressBars(2, '正在建立免密上传通道…', '0%', '准备建立连接…', '', true);
     var progWrap = $('progressWrap');
-    var progFill = $('progressFill');
-    var progLeft = $('progressLeft');
-    var progRight = $('progressRight');
-    progWrap.className = 'progress-wrap show';
-    progFill.style.width = '2%';
-    progLeft.textContent = '正在建立免密上传通道…';
-    progRight.textContent = '0%';
     try { progWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
 
     try {
@@ -816,7 +940,6 @@
       }
 
       // Upload only items that aren't already 'done'
-      var lastRenderTs = 0;
       for (var i = 0; i < items.length; i++) {
         var it = items[i];
         if (it.uploadState === 'done' && it.tusId) continue;
@@ -824,25 +947,24 @@
         it.uploadState = 'uploading';
         it.errorMsg = '';
         renderList();
-        updateGlobalProgress('正在上传 (' + (i + 1) + '/' + items.length + ')：' + it.file.name);
+        updateGlobalProgress('正在传输 (' + (i + 1) + '/' + items.length + ')：' + it.file.name, it);
 
         try {
           await uploadItemWithTus(it, sess.accessToken, function () {
-            updateGlobalProgress('正在上传 (' + (i + 1) + '/' + items.length + ')：' + it.file.name);
-            var now = Date.now();
-            if (now - lastRenderTs > 450) {
-              lastRenderTs = now;
-              renderList();
-            }
+            updateGlobalProgress('正在传输 (' + (i + 1) + '/' + items.length + ')：' + it.file.name, it);
           });
           it.uploadState = 'done';
           it.uploadedBytes = it.file.size;
           it.errorMsg = '';
           renderList();
+          updateGlobalProgress('已传完 (' + (i + 1) + '/' + items.length + ')：' + it.file.name, null);
         } catch (fileErr) {
           it.uploadState = 'failed';
           it.errorMsg = (fileErr && fileErr.message) ? fileErr.message : '网络中断';
           renderList();
+          var doneBytesNow = items.reduce(function (s, x) { return s + (x.uploadState === 'done' ? x.file.size : Math.min(x.file.size, x.uploadedBytes || 0)); }, 0);
+          var failPct = totalBytes > 0 ? Math.min(99, Math.round((doneBytesNow / totalBytes) * 100)) : 0;
+          setProgressBars(failPct, '传输在 ' + it.file.name + ' 处中断', failPct + '%', formatSize(doneBytesNow) + ' / ' + formatSize(totalBytes), '可续传或先送达已完成项', false);
 
           var doneNow = items.filter(function (x) { return x.uploadState === 'done'; }).length;
           if (doneNow > 0) {
@@ -856,13 +978,11 @@
       }
 
       // All files are done -> finalize into Erugo Share
-      progLeft.textContent = '正在封装原图批次并送达收件箱…';
-      progFill.style.width = '99%';
+      setProgressBars(99, '正在封装原图批次并送达收件箱…', '99%', formatSize(totalBytes) + ' / ' + formatSize(totalBytes), '最后一步…', true);
 
       var res = await finalizeItems(items, sess);
 
-      progFill.style.width = '100%';
-      progRight.textContent = '100%';
+      setProgressBars(100, '原图已全部送达！', '100%', formatSize(res.totalBytes) + ' / ' + formatSize(res.totalBytes), '完成', false);
 
       $('mainCard').style.display = 'none';
       $('doneDesc').textContent = '已将 ' + res.count + ' 个原文件（' + formatSize(res.totalBytes) + '）按原始字节无损送达，EXIF 与拍摄信息全程未改动。你可以直接通知对方查收！';
@@ -890,14 +1010,7 @@
     showOk('');
     renderList();
 
-    var progWrap = $('progressWrap');
-    var progFill = $('progressFill');
-    var progLeft = $('progressLeft');
-    var progRight = $('progressRight');
-    progWrap.className = 'progress-wrap show';
-    progFill.style.width = '95%';
-    progLeft.textContent = '正在把已传完的 ' + doneItems.length + ' 个原文件送达收件箱…';
-    progRight.textContent = '95%';
+    setProgressBars(95, '正在把已传完的 ' + doneItems.length + ' 个原文件送达收件箱…', '95%', '正在封装…', '', true);
 
     try {
       var res = await finalizeItems(doneItems, sessionState);
@@ -913,7 +1026,7 @@
         items[i].errorMsg = '';
       }
 
-      progWrap.className = 'progress-wrap';
+      $('progressWrap').className = 'progress-wrap';
       if (!items.length) {
         $('mainCard').style.display = 'none';
         $('doneDesc').textContent = '已将 ' + res.count + ' 个原文件（' + formatSize(res.totalBytes) + '）无损送达！';

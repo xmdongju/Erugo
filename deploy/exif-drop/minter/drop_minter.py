@@ -154,7 +154,7 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>原图无损上传（{safe_label}）</title>
-  <link rel="stylesheet" href="/exif-guard/drop.css?v=4" />
+  <link rel="stylesheet" href="/exif-guard/drop.css?v=5" />
 </head>
 <body>
   <div class="wrap">
@@ -215,8 +215,12 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
       <div class="progress-wrap" id="progressWrap">
         <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
         <div class="progress-text">
-          <span id="progressLeft">准备上传…</span>
+          <span id="progressLeft">准备传输…</span>
           <span id="progressRight">0%</span>
+        </div>
+        <div class="progress-sub">
+          <span id="progressSubLeft"></span>
+          <span id="progressSubRight"></span>
         </div>
         <div class="awake-tip">📱 上传期间请保持亮屏，不要切回微信或锁屏</div>
       </div>
@@ -242,13 +246,20 @@ def build_drop_page_html(slug: str, label: str, origin: str) -> str:
   <div class="sticky-dock" id="stickyDock">
     <div class="sticky-dock-inner">
       <div class="dock-status" id="dockStatus"></div>
+      <div class="dock-prog" id="dockProg">
+        <div class="dock-prog-track"><div class="dock-prog-fill" id="dockProgFill"></div></div>
+        <div class="dock-prog-meta">
+          <span id="dockProgLeft">准备传输…</span>
+          <span id="dockProgRight">0%</span>
+        </div>
+      </div>
       <button type="button" class="upload-btn" id="dockUploadBtn" disabled>请先选择照片或视频</button>
       <button type="button" class="secondary-btn" id="dockPartialBtn" style="display:none;"></button>
     </div>
   </div>
   <script>window.__DROP_CONFIG__ = {cfg_json};</script>
-  <script src="/exif-guard/exifr.lite.umd.js?v=4" defer></script>
-  <script src="/exif-guard/drop.js?v=4" defer></script>
+  <script src="/exif-guard/exifr.lite.umd.js?v=5" defer></script>
+  <script src="/exif-guard/drop.js?v=5" defer></script>
 </body>
 </html>
 """
